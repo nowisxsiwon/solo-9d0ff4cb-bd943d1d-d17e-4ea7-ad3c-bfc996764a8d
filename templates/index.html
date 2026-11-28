@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双上联边界路由器 · 平滑重启演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>双上联边界路由器 · BGP 平滑重启演练</h1>
+      <p class="sub">A 侧执行重启演练；B 侧通告随时可改。旧通告最多沿用
+        <span id="grace-len">30s</span>，宽限期从首次重启计时。</p>
+    </div>
+    <div class="clockbox" title="逻辑时钟，每次推进由按钮控制">
+      <span class="clock-label">逻辑时钟</span>
+      <span id="clock" class="clock">T+0s</span>
+      <span class="publish">快照 <b id="publish-seq">#0</b> · 事件 <b id="event-total">0</b></span>
+    </div>
+  </header>
+
+  <div id="flash" class="flash" hidden></div>
+
+  <main>
+    <section class="board">
+      <h2>两侧状态</h2>
+      <div class="sides">
+        <article id="side-A" class="side-card" data-state="UP">
+          <header>
+            <h3>上联 A <span class="tag">演练侧</span></h3>
+            <span class="side-state"></span>
+          </header>
+          <div class="side-detail"></div>
+          <div class="grace-bar" hidden><div class="grace-fill"></div></div>
+          <div class="side-actions">
+            <button id="btn-restart" type="button" class="danger">重启（断会话保转发）</button>
+            <button id="btn-connect" type="button">重连</button>
+            <button id="btn-down" type="button" class="warn">再次掉线</button>
+            <button id="btn-eor" type="button" class="ok">报齐 EOR</button>
+          </div>
+        </article>
+
+        <article id="side-B" class="side-card" data-state="UP">
+          <header>
+            <h3>上联 B <span class="tag alt">对照侧</span></h3>
+            <span class="side-state"></span>
+          </header>
+          <div class="side-detail"></div>
+          <div class="grace-bar" hidden><div class="grace-fill"></div></div>
+          <div class="side-actions">
+            <button id="btn-b-restart" type="button" class="danger">重启 B</button>
+            <button id="btn-b-connect" type="button">重连 B</button>
+            <button id="btn-b-drop" type="button" class="warn">B 再次掉线</button>
+            <button id="btn-b-eor" type="button" class="ok">B 报齐</button>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>操作</h2>
+      <div class="op-grid">
+        <div class="op-card">
+          <h3>A 侧重报</h3>
+          <p class="muted">逐条重报，可覆盖优先级。填写旧会话号可验证迟到消息被丢弃。</p>
+          <label>前缀 <select id="readv-prefix"></select></label>
+          <label>新优先级（可选） <input id="readv-priority" type="number" min="1" max="65535" placeholder="留空用内置值"></label>
+          <label>声称的会话号（可选） <input id="readv-session" type="number" min="1" placeholder="旧会话号"></label>
+          <button id="btn-readv" type="button" class="ok">发送 A 通告</button>
+        </div>
+
+        <div class="op-card">
+          <h3>B 侧通告</h3>
+          <p class="muted">B 侧通告立即生效；留空优先级表示撤销该前缀。</p>
+          <label>前缀 <select id="adv-prefix"></select></label>
+          <label>优先级 <input id="adv-priority" type="number" min="1" max="65535" placeholder="留空=撤销"></label>
+          <button id="btn-b-adv" type="button">发送 B 通告</button>
+        </div>
+
+        <div class="op-card">
+          <h3>推进时钟</h3>
+          <p class="muted">宽限期按逻辑时钟计算，到期自动整批撤下旧通告。</p>
+          <div class="advance-row">
+            <button type="button" data-advance="5">+5s</button>
+            <button type="button" data-advance="10">+10s</button>
+            <button type="button" data-advance="30">+30s</button>
+          </div>
+          <label>自定义秒数 <input id="advance-seconds" type="number" min="1" value="5"></label>
+          <button id="btn-advance-custom" type="button">推进</button>
+        </div>
+
+        <div class="op-card">
+          <h3>脚本演示</h3>
+          <p class="muted">自动按顺序执行，包含重启、重报、掉线与迟到消息。</p>
+          <label>场景 <select id="preset-select"></select></label>
+          <p id="preset-hint" class="hint"></p>
+          <ol id="preset-steps" class="preset-steps"></ol>
+          <button id="preset-run" type="button" class="ok">重置并自动执行</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>前缀选路</h2>
+      <table class="prefix-table">
+        <thead>
+          <tr>
+            <th>前缀</th>
+            <th>内置优先级</th>
+            <th>A 侧通告</th>
+            <th>B 侧通告</th>
+            <th>选中出口</th>
+            <th>重选次数</th>
+          </tr>
+        </thead>
+        <tbody id="prefix-body"></tbody>
+      </table>
+      <p class="muted small">“旧通告”表示该出口正在沿用重启前的路由；同一前缀一旦收到正常通告即替换旧条目。</p>
+    </section>
+
+    <section class="panel">
+      <h2>宽限时间轴 <span id="yard-scale" class="muted small"></span></h2>
+      <div class="yard">
+        <div id="yard-now-line" class="now-line"></div>
+        <div class="lane" data-side="A">
+          <span class="lane-name">A</span>
+          <div class="lane-track"><div class="lane-bar"></div><div class="lane-marker"></div></div>
+          <span class="lane-state"></span>
+        </div>
+        <div class="lane" data-side="B">
+          <span class="lane-name">B</span>
+          <div class="lane-track"><div class="lane-bar"></div><div class="lane-marker"></div></div>
+          <span class="lane-state"></span>
+        </div>
+      </div>
+      <div class="yard-foot muted small">当前 <b id="yard-now">T+0s</b>；色块为宽限期，竖线为逻辑时钟。</div>
+    </section>
+
+    <section class="panel">
+      <h2>重选统计</h2>
+      <div class="metrics">
+        <div><span id="metric-batches">0</span><small>增量重选批次</small></div>
+        <div><span id="metric-prefixes">0</span><small>累计重选前缀次数</small></div>
+        <div class="wide"><span id="metric-last">—</span><small>最近批次涉及前缀</small></div>
+      </div>
+    </section>
+
+    <section class="panel split">
+      <div>
+        <h2>事件记录</h2>
+        <table class="event-table">
+          <thead><tr><th>时间</th><th>类型</th><th>侧</th><th>说明</th><th>影响前缀</th></tr></thead>
+          <tbody id="event-body"></tbody>
+        </table>
+      </div>
+      <div>
+        <h2>页面快照轨迹</h2>
+        <p class="muted small">每次接口返回后页面渲染出的选路结果（只读，用于核对没有中间态）。</p>
+        <ul id="timeline" class="timeline"><li class="muted">还没有操作</li></ul>
+      </div>
+    </section>
+
+    <footer>
+      <button id="btn-reset" type="button" class="warn">重置演练</button>
+      <span class="muted small">逻辑时钟仅由“推进时钟”驱动；服务端重新发布时也只会先算完整批再一次性替换快照。</span>
+    </footer>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

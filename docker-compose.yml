@@ -1,0 +1,12 @@
+services:
+  drill:
+    build: .
+    image: bgp-graceful-restart-drill:local
+    container_name: bgp-gr-drill
+    ports:
+      - "8000:8000"
+    environment:
+      # Grace period is fixed at 30s for the drill; override only for demos.
+      GRACE_SECONDS: "30"
+      PORT: "8000"
+    restart: unless-stopped
