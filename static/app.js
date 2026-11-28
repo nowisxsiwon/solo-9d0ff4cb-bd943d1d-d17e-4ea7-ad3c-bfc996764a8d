@@ -132,6 +132,7 @@ function describeAction(action) {
     case "readvertise": return `${action.side} 重报 ${action.prefix}`;
     case "complete": return `${action.side} 侧报齐`;
     case "advertise": return `${action.side} 侧更新 ${action.prefix}`;
+    case "set_cap": return action.limit == null ? "取消 B 接收上限" : `设置 B 接收上限 ${action.limit}`;
     case "advance": return `时钟推进 ${action.seconds}s`;
     case "reset": return "重置演练";
     default: return action.type;
@@ -180,6 +181,7 @@ function render(snap) {
 
   renderSides(snap);
   renderPrefixes(snap);
+  renderCap(snap);
   renderYard(snap);
   renderEvents(snap);
   renderMetrics(snap);
@@ -290,7 +292,7 @@ function renderPrefixes(snap) {
     tr.appendChild(builtin);
 
     tr.appendChild(routeCell(a, "A"));
-    tr.appendChild(routeCell(b, "B"));
+    tr.appendChild(routeCell(b, "B", row.b_waitlist_rank));
     tr.appendChild(egressCell);
 
     const gen = document.createElement("td");
@@ -309,10 +311,48 @@ function cell(text) {
   return td;
 }
 
-function routeCell(route, side) {
+function renderCap(snap) {
+  const cap = snap.cap;
+  const summary = $("#cap-summary");
+  const input = $("#cap-limit");
+  if (cap.limited) {
+    summary.innerHTML = `上限 <b>${cap.limit}</b> · 已用名额 <b>${cap.occupied}</b> · 剩余 <b>${cap.available}</b>`;
+    summary.classList.toggle("full", cap.available === 0);
+    if (document.activeElement !== input && input.value === "") input.placeholder = `当前上限 ${cap.limit}`;
+  } else {
+    summary.textContent = "未设上限，B 侧不限额。";
+    summary.classList.remove("full");
+  }
+
+  const list = $("#cap-waitlist");
+  if (!cap.waitlist.length) {
+    list.replaceChildren();
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = "暂无候补";
+    list.appendChild(li);
+    return;
+  }
+  list.replaceChildren(
+    ...cap.waitlist.map((w) => {
+      const li = document.createElement("li");
+      li.dataset.seq = String(w.seq);
+      li.innerHTML = `<span class="wl-rank">#${w.rank}</span>
+        <span class="wl-prefix">${w.prefix}</span>
+        <span class="muted">优先级 ${w.priority} · 会话 ${w.session_id} · T+${w.enqueued_at}s 到达</span>`;
+      return li;
+    })
+  );
+}
+
+function routeCell(route, side, waitlistRank) {
   const td = document.createElement("td");
   td.className = "route";
   if (!route) {
+    if (side === "B" && waitlistRank) {
+      td.innerHTML = `<span class="route-pill waiting">候补第 ${waitlistRank} 位 · 暂不参与选路</span>`;
+      return td;
+    }
     td.innerHTML = `<span class="muted">未通告</span>`;
     return td;
   }
@@ -389,13 +429,15 @@ const EVENT_LABELS = {
   init: "初始化", reset: "重置", restart: "重启", reconnect: "重连",
   drop: "再次掉线", readvertise: "重报", eor: "报齐", withdraw: "撤销",
   advertise: "通告", advance: "推进时钟", grace_expired: "宽限到期",
-  stale_ignored: "丢弃迟到消息", noop: "无操作",
+  stale_ignored: "丢弃迟到消息", noop: "无操作", set_cap: "设置上限",
+  waitlist_enqueue: "进入候补", waitlist_update: "候补更新",
+  waitlist_admit: "候补补位", waitlist_purge: "清除候补",
 };
 function eventLabel(type) { return EVENT_LABELS[type] || type; }
 function eventKind(type) {
   if (["restart", "drop", "grace_expired"].includes(type)) return "danger";
-  if (["reconnect", "readvertise", "eor"].includes(type)) return "info";
-  if (type === "stale_ignored") return "warn";
+  if (["reconnect", "readvertise", "eor", "waitlist_admit"].includes(type)) return "info";
+  if (type === "stale_ignored" || type === "waitlist_enqueue" || type === "waitlist_purge") return "warn";
   return "neutral";
 }
 
@@ -490,6 +532,20 @@ function bindStaticActions() {
     const action = { type: "advertise", side: "B", prefix };
     if (priorityRaw) action.priority = Number(priorityRaw);
     sendAction(action);
+  });
+
+  bind("#btn-cap-set", () => {
+    const raw = $("#cap-limit").value.trim();
+    const limit = Number(raw);
+    if (!Number.isInteger(limit) || limit <= 0) {
+      setFlash("接收上限必须是正整数", "warn");
+      return;
+    }
+    sendAction({ type: "set_cap", side: "B", limit });
+  });
+
+  bind("#btn-cap-clear", () => {
+    sendAction({ type: "set_cap", side: "B" });
   });
 
   $$("button[data-advance]").forEach((btn) => {

@@ -108,3 +108,73 @@ def test_reset_endpoint(client):
 
 def test_healthz(client):
     assert client.get("/healthz").get_json() == {"ok": True}
+
+
+def test_cap_block_present_and_set_cap_flow(client):
+    snap = client.get("/api/state").get_json()
+    assert snap["cap"]["limited"] is False
+    assert snap["cap"]["limit"] is None
+    assert snap["cap"]["waitlist"] == []
+    assert all(row["b_waitlist_rank"] is None for row in snap["prefixes"])
+
+    # The 3-prefix fixture starts with two B advertisements, so cap 2 fits.
+    r = act(client, type="set_cap", side="B", limit=2)
+    assert r.status_code == 200
+    cap = r.get_json()["state"]["cap"]
+    assert cap["limit"] == 2 and cap["limited"] is True
+    r = act(client, type="set_cap", side="B", limit=0)
+    assert r.status_code == 400
+    assert r.get_json()["code"] == "bad_cap"
+    r = act(client, type="set_cap", side="A", limit=1)
+    assert r.status_code == 400
+    assert r.get_json()["code"] == "bad_side"
+
+
+def test_cap_below_occupied_returns_409_with_snapshot(client):
+    # Fixture initially has B routes for 203.0.113.0/24 and 198.51.100.0/24.
+    r = act(client, type="set_cap", side="B", limit=1)
+    assert r.status_code == 409
+    body = r.get_json()
+    assert body["code"] == "cap_below_occupied"
+    assert body["state"]["cap"]["limit"] is None
+
+
+def test_cap_waitlist_and_backfill_over_http(client):
+    # Fixture starts with B ads for 203.0.113.0/24 and 198.51.100.0/24.
+    # Withdraw one so a cap of 1 leaves exactly one occupied slot.
+    act(client, type="advertise", side="B", prefix="198.51.100.0/24")
+    act(client, type="set_cap", side="B", limit=1)
+    act(client, type="advertise", side="B", prefix="198.51.100.0/24", priority=200)
+    act(client, type="advertise", side="B", prefix="192.0.2.0/24", priority=300)
+    snap = client.get("/api/state").get_json()
+    assert [w["prefix"] for w in snap["cap"]["waitlist"]] == [
+        "198.51.100.0/24",
+        "192.0.2.0/24",
+    ]
+    queued_row = next(r for r in snap["prefixes"] if r["prefix"] == "192.0.2.0/24")
+    assert queued_row["routes"]["B"] is None
+    assert queued_row["b_waitlist_rank"] == 2
+
+    # Repeated announcement of a queued prefix only refreshes priority.
+    act(client, type="advertise", side="B", prefix="198.51.100.0/24", priority=250)
+    snap = client.get("/api/state").get_json()
+    first = snap["cap"]["waitlist"][0]
+    assert first["prefix"] == "198.51.100.0/24" and first["priority"] == 250
+
+    # Freeing the occupied slot admits the first queued prefix in the response.
+    r = act(client, type="advertise", side="B", prefix="203.0.113.0/24")
+    state = r.get_json()["state"]
+    assert [w["prefix"] for w in state["cap"]["waitlist"]] == ["192.0.2.0/24"]
+    row = next(x for x in state["prefixes"] if x["prefix"] == "198.51.100.0/24")
+    assert row["routes"]["B"]["priority"] == 250
+    assert row["selected"]["egress"] == "B"
+
+
+def test_reset_lifts_cap_and_clears_waitlist(client):
+    act(client, type="advertise", side="B", prefix="198.51.100.0/24")
+    act(client, type="set_cap", side="B", limit=1)
+    act(client, type="advertise", side="B", prefix="198.51.100.0/24", priority=200)
+    act(client, type="advertise", side="B", prefix="192.0.2.0/24", priority=300)
+    r = client.post("/api/reset")
+    cap = r.get_json()["state"]["cap"]
+    assert cap["limited"] is False and cap["waitlist"] == []

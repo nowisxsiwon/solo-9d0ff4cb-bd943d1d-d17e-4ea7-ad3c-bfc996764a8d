@@ -78,6 +78,21 @@
           <button id="btn-b-adv" type="button">发送 B 通告</button>
         </div>
 
+        <div class="op-card cap-card">
+          <h3>B 上联接收上限</h3>
+          <p class="muted">正整数上限；每条已接收前缀（含宽限期保留的旧通告）占一个名额。设得比当前占用低会被拒绝。</p>
+          <label>接收上限（正整数） <input id="cap-limit" type="number" min="1" step="1" placeholder="留空=不限额"></label>
+          <div class="cap-row">
+            <button id="btn-cap-set" type="button" class="ok">设置上限</button>
+            <button id="btn-cap-clear" type="button" class="warn">取消限额</button>
+          </div>
+          <div id="cap-summary" class="cap-summary muted small">未设上限，B 侧不限额。</div>
+          <div class="waitlist-box">
+            <h4>候补顺序（暂不参与选路）</h4>
+            <ol id="cap-waitlist" class="waitlist"><li class="muted">暂无候补</li></ol>
+          </div>
+        </div>
+
         <div class="op-card">
           <h3>推进时钟</h3>
           <p class="muted">宽限期按逻辑时钟计算，到期自动整批撤下旧通告。</p>

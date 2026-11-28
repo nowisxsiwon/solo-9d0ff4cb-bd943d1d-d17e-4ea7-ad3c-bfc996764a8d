@@ -137,6 +137,18 @@ select, input {
   font-family: inherit;
 }
 .advance-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.cap-card { grid-column: span 2; }
+.cap-row { display: flex; gap: 8px; }
+.cap-row button { flex: 1; }
+.cap-summary { padding: 6px 9px; background: #0f1419; border: 1px solid var(--line); border-radius: 6px; }
+.cap-summary b { color: var(--text); }
+.cap-summary.full { border-color: var(--warn); color: #f0d58c; }
+.waitlist-box h4 { margin: 2px 0 6px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.waitlist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; max-height: 170px; overflow-y: auto; }
+.waitlist li { display: flex; gap: 8px; align-items: center; background: #0f1419; border: 1px solid var(--line); border-left: 2px solid var(--warn); border-radius: 5px; padding: 5px 9px; font-size: 12px; }
+.wl-rank { font-weight: 700; color: var(--warn); font-variant-numeric: tabular-nums; }
+.wl-prefix { font-weight: 600; }
+.route-pill.waiting { background: #2c2412; color: #f0c76a; border: 1px dashed var(--warn); }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .hint { margin: 0; font-size: 12px; color: #b9c6d3; min-height: 34px; }

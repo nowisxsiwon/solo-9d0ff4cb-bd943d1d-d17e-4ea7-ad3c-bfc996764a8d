@@ -30,6 +30,7 @@ def create_app(engine: DrillEngine | None = None) -> Flask:
         return jsonify(
             {
                 "grace_seconds": engine.grace_seconds,
+                "cap_supported_side": "B",
                 "prefixes": [
                     {"prefix": prefix, "builtin": prios}
                     for prefix, prios in engine.builtin_config()

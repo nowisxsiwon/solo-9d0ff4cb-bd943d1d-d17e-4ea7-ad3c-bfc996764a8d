@@ -97,6 +97,27 @@ def check_state(snap):
     assert snap["sides"]["A"]["stale_count"] == sum(
         1 for row in snap["prefixes"] if row["routes"]["A"] and not row["routes"]["A"]["fresh"]
     )
+    # Cap bookkeeping must always agree with the route table: the occupied
+    # count equals the number of B routes, and every waitlisted prefix has no
+    # B route (it has not been admitted and cannot influence selection).
+    cap = snap["cap"]
+    b_route_count = sum(1 for row in snap["prefixes"] if row["routes"]["B"] is not None)
+    assert cap["occupied"] == b_route_count
+    if cap["limited"]:
+        assert cap["occupied"] <= cap["limit"]
+        assert cap["available"] == cap["limit"] - cap["occupied"]
+    else:
+        assert cap["limit"] is None and cap["available"] is None
+    queued = {w["prefix"]: w["rank"] for w in cap["waitlist"]}
+    assert len(queued) == len(cap["waitlist"])  # one queue entry per prefix
+    for row in snap["prefixes"]:
+        in_queue = row["prefix"] in queued
+        assert bool(row["b_waitlist_rank"]) == in_queue
+        if in_queue:
+            assert row["routes"]["B"] is None
+            assert row["b_waitlist_rank"] == queued[row["prefix"]]
+    if cap["waitlist"]:
+        assert [w["rank"] for w in cap["waitlist"]] == list(range(1, len(cap["waitlist"]) + 1))
 
 
 def scenario_reconnect_again(c: Client):
@@ -281,6 +302,116 @@ def scenario_snapshot_is_atomic(c: Client):
     return len(observations)
 
 
+def scenario_cap_eor_backfill(c: Client):
+    """B receive cap: waitlisted prefixes are backfilled in order on EOR."""
+    c.act(type="reset")
+    # The built-in config has four B advertisements.
+    snap = c.state()
+    assert snap["cap"]["limited"] is False
+    assert snap["cap"]["occupied"] == 4
+
+    c.act(type="set_cap", side="B", limit=4)
+    # Two more prefixes arrive while every slot is taken: they queue in order.
+    c.act(type="advertise", side="B", prefix="192.0.2.0/24", priority=400)
+    c.act(type="advertise", side="B", prefix="10.10.9.0/24", priority=400)
+    snap = c.state()
+    check_state(snap)
+    assert [w["prefix"] for w in snap["cap"]["waitlist"]] == [
+        "192.0.2.0/24",
+        "10.10.9.0/24",
+    ]
+    # Queued prefixes do not participate in selection yet.
+    queued = next(r for r in snap["prefixes"] if r["prefix"] == "192.0.2.0/24")
+    assert queued["routes"]["B"] is None and queued["b_waitlist_rank"] == 1
+
+    # Lowering below occupancy is refused and leaves the cap untouched.
+    body = c.act(expect=409, type="set_cap", side="B", limit=3)
+    assert body["code"] == "cap_below_occupied"
+    assert c.state()["cap"]["limit"] == 4
+
+    # B restarts: the session-1 waitlist is purged; stale routes keep slots.
+    c.act(type="restart", side="B")
+    snap = c.state()
+    check_state(snap)
+    assert snap["cap"]["waitlist"] == []
+    assert snap["cap"]["occupied"] == 4  # retained stale ads still count
+
+    c.act(type="reconnect", side="B")
+    # A session-2 announcement still finds the stale routes holding every slot.
+    c.act(type="advertise", side="B", prefix="192.0.2.0/24", priority=400)
+    assert [w["prefix"] for w in c.state()["cap"]["waitlist"]] == ["192.0.2.0/24"]
+
+    # EOR withdraws the four stale routes in one batch and backfills the queue.
+    c.act(type="complete", side="B")
+    snap = c.state()
+    check_state(snap)
+    cap = snap["cap"]
+    assert cap["waitlist"] == []
+    assert cap["occupied"] == 1
+    row = next(r for r in snap["prefixes"] if r["prefix"] == "192.0.2.0/24")
+    assert row["routes"]["B"] is not None and row["selected"]["egress"] == "B"
+    # The withdrawn B-only prefix is now unreachable, not half-updated.
+    assert c.egress()["172.20.0.0/16"] is None
+    eor = [e for e in snap["events"] if e["type"] == "eor"][-1]
+    assert eor["admitted"] == ["192.0.2.0/24"]
+    # Raising the cap above occupancy is accepted; reset restores unlimited.
+    c.act(type="set_cap", side="B", limit=9)
+    assert c.state()["cap"]["limit"] == 9
+    c.act(type="reset")
+    cap = c.state()["cap"]
+    assert cap["limited"] is False and cap["waitlist"] == []
+    return snap
+
+
+def scenario_cap_redrop_purges_waitlist(c: Client):
+    """B receive cap: a session ending (restart/drop) clears its waitlist."""
+    c.act(type="reset")
+    # Free one slot, then pin the cap so the re-advertisement must queue.
+    c.act(type="advertise", side="B", prefix="172.20.0.0/16")  # withdraw
+    c.act(type="set_cap", side="B", limit=3)
+    c.act(type="advertise", side="B", prefix="172.20.0.0/16", priority=180)
+    c.act(type="advertise", side="B", prefix="192.0.2.0/24", priority=400)
+    snap = c.state()
+    check_state(snap)
+    assert [w["prefix"] for w in snap["cap"]["waitlist"]] == [
+        "172.20.0.0/16",
+        "192.0.2.0/24",
+    ]
+    # A repeated announcement updates priority but keeps arrival position.
+    c.act(type="advertise", side="B", prefix="172.20.0.0/16", priority=260)
+    first = c.state()["cap"]["waitlist"][0]
+    assert first["prefix"] == "172.20.0.0/16" and first["priority"] == 260
+
+    c.act(type="restart", side="B")
+    snap = c.state()
+    check_state(snap)
+    assert snap["cap"]["waitlist"] == []
+    assert snap["sides"]["B"]["counts"]["waitlist_purge"] == 2
+    # The three accepted routes went stale but still occupy their slots.
+    assert snap["cap"]["occupied"] == 3
+
+    c.act(type="reconnect", side="B")
+    c.act(type="advertise", side="B", prefix="172.20.0.0/16", priority=260)
+    assert [w["prefix"] for w in c.state()["cap"]["waitlist"]] == ["172.20.0.0/16"]
+
+    # Dropping again ends session 2 and purges that session's queue as well.
+    c.act(type="drop", side="B")
+    snap = c.state()
+    check_state(snap)
+    assert snap["cap"]["waitlist"] == []
+    assert snap["sides"]["B"]["counts"]["waitlist_purge"] == 3
+
+    # Grace expiry withdraws the stale routes; with an empty queue nothing is
+    # admitted and every snapshot along the way stays internally consistent.
+    c.act(type="advance", seconds=31)
+    snap = c.state()
+    check_state(snap)
+    assert snap["sides"]["B"]["state"] == "DOWN"
+    assert snap["cap"]["occupied"] == 0 and snap["cap"]["waitlist"] == []
+    assert c.egress()["172.20.0.0/16"] is None
+    return snap
+
+
 def main(base=None):
     server = None
     if base is None:
@@ -302,6 +433,12 @@ def main(base=None):
         print("== scenario: atomic snapshots ==")
         n = scenario_snapshot_is_atomic(c)
         print(f"   OK ({n} distinct publish_seq observed during poll)")
+        print("== scenario: B cap EOR backfill ==")
+        scenario_cap_eor_backfill(c)
+        print("   OK")
+        print("== scenario: B cap redrop purges waitlist ==")
+        scenario_cap_redrop_purges_waitlist(c)
+        print("   OK")
         print("ALL DRILL SCENARIOS PASSED")
         return 0
     finally:

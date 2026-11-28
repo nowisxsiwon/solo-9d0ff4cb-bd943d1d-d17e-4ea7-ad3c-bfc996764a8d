@@ -381,3 +381,296 @@ def test_rejected_action_still_publishes_and_records_nothing_in_state():
         do(engine, type="nope")
     assert engine.snapshot()["publish_seq"] == seq + 1
     assert egress(engine, "203.0.113.0/24") == A
+
+
+# ------------------------------------------------------------- B receive cap
+def cap_only_engine(grace: int = 30) -> DrillEngine:
+    """Four A-only prefixes so B advertisements are all operator-driven."""
+    return DrillEngine(
+        prefixes=[
+            ("192.0.2.1/24", {A: 100}),
+            ("192.0.2.2/24", {A: 100}),
+            ("192.0.2.3/24", {A: 100}),
+            ("192.0.2.4/24", {A: 100}),
+        ],
+        grace_seconds=grace,
+    )
+
+
+def cap_view(engine_or_snap) -> dict:
+    snap = engine_or_snap if isinstance(engine_or_snap, dict) else engine_or_snap.snapshot()
+    return snap["cap"]
+
+
+def waitlist(engine: DrillEngine):
+    return [(w["rank"], w["prefix"]) for w in cap_view(engine)["waitlist"]]
+
+
+def test_cap_starts_unlimited_and_snapshot_exposes_cap_block():
+    engine = cap_only_engine()
+    cap = cap_view(engine)
+    assert cap["limited"] is False
+    assert cap["limit"] is None
+    assert cap["occupied"] == 0
+    assert cap["available"] is None
+    assert cap["waitlist"] == []
+
+
+def test_set_cap_requires_positive_integer():
+    engine = cap_only_engine()
+    for bad in (0, -1, 1.5, "2", True, None):
+        if bad is None:
+            continue  # None means "lift the cap", not an invalid value
+        with pytest.raises(ActionError) as err:
+            do(engine, type="set_cap", side=B, limit=bad)
+        assert err.value.code == "bad_cap"
+    # Only side B supports a receive cap.
+    with pytest.raises(ActionError) as err:
+        do(engine, type="set_cap", side=A, limit=2)
+    assert err.value.code == "bad_side"
+
+
+def test_cap_below_occupied_is_rejected_and_keeps_previous_cap():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=2)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    before = engine.snapshot()
+    with pytest.raises(ActionError) as err:
+        do(engine, type="set_cap", side=B, limit=1)
+    assert err.value.code == "cap_below_occupied"
+    assert err.value.status == 409
+    after = engine.snapshot()
+    assert cap_view(after)["limit"] == 2
+    assert after["prefixes"] == before["prefixes"]    # Setting the same/higher value is accepted.
+    do(engine, type="set_cap", side=B, limit=2)
+    do(engine, type="set_cap", side=B, limit=3)
+    assert cap_view(engine)["limit"] == 3
+
+
+def test_stale_b_routes_keep_occupying_slots_during_grace():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=2)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="restart", side=B)
+    cap = cap_view(engine)
+    assert cap["occupied"] == 2  # retained stale advertisements still hold slots
+    assert cap["available"] == 0
+    # A new prefix cannot be admitted while stale routes retain the slots.
+    do(engine, type="reconnect", side=B)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=200)
+    assert waitlist(engine) == [(1, "192.0.2.3/24")]
+
+
+def test_full_cap_queues_new_prefixes_in_arrival_order_and_skips_selection():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=2)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=500)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=500)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=500)
+    do(engine, type="advertise", side=B, prefix="192.0.2.4/24", priority=500)
+    cap = cap_view(engine)
+    assert cap["occupied"] == 2
+    assert cap["available"] == 0
+    assert waitlist(engine) == [(1, "192.0.2.3/24"), (2, "192.0.2.4/24")]
+    # Waitlisted prefixes carry no B route and do not participate in selection.
+    for queued in ("192.0.2.3/24", "192.0.2.4/24"):
+        row = next(r for r in engine.snapshot()["prefixes"] if r["prefix"] == queued)
+        assert row["routes"][B] is None
+        assert row["selected"]["egress"] == A
+        assert row["b_waitlist_rank"] is not None
+    # Accepted prefixes still select B.
+    assert egress(engine, "192.0.2.1/24") == B
+
+
+def test_repeated_announcement_of_waitlisted_prefix_updates_priority_only():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=999)
+    assert waitlist(engine) == [(1, "192.0.2.2/24"), (2, "192.0.2.3/24")]
+    entry = cap_view(engine)["waitlist"][0]
+    assert entry["priority"] == 999  # priority refreshed ...
+    assert entry["rank"] == 1        # ... arrival position unchanged
+
+
+def test_withdraw_waitlisted_prefix_dequeues_without_touching_routes():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24")  # withdraw while queued
+    assert waitlist(engine) == [(1, "192.0.2.3/24")]
+    row = next(r for r in engine.snapshot()["prefixes"] if r["prefix"] == "192.0.2.2/24")
+    assert row["routes"][B] is None
+
+
+def test_updates_of_accepted_prefix_keep_working_when_full():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)  # queued
+    # Re-report the accepted prefix at a new priority: still one slot occupied.
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=400)
+    cap = cap_view(engine)
+    assert cap["occupied"] == 1
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    row = next(r for r in engine.snapshot()["prefixes"] if r["prefix"] == "192.0.2.1/24")
+    assert row["routes"][B]["priority"] == 400
+
+
+def test_manual_withdraw_backfills_waitlist_in_arrival_order_one_batch():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=300)
+    batches_before = engine.snapshot()["metrics"]["recompute_batches"]
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24")  # withdraw frees the slot
+    snap = engine.snapshot()
+    # p2 (first in queue) is admitted and re-selected in the same action.
+    assert waitlist(engine) == [(1, "192.0.2.3/24")]
+    assert egress(engine, "192.0.2.2/24") == B
+    row = next(r for r in snap["prefixes"] if r["prefix"] == "192.0.2.2/24")
+    assert row["routes"][B]["priority"] == 200
+    assert snap["metrics"]["last_reason"] == "withdraw_backfill"
+    assert snap["metrics"]["recompute_batches"] == batches_before + 1
+    admit = [e for e in snap["events"] if e["type"] == "waitlist_admit"][-1]
+    assert admit["admitted"] == ["192.0.2.2/24"]
+
+
+def test_raising_cap_admits_waitlist_and_lifting_cap_clears_queue():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=200)
+    do(engine, type="set_cap", side=B, limit=3)
+    cap = cap_view(engine)
+    assert cap["occupied"] == 3
+    assert cap["waitlist"] == []
+    assert egress(engine, "192.0.2.2/24") == B
+    assert egress(engine, "192.0.2.3/24") == B
+
+    # Fill again, then lift the cap entirely: everyone is admitted.
+    do(engine, type="advertise", side=B, prefix="192.0.2.4/24", priority=200)
+    assert waitlist(engine) == [(1, "192.0.2.4/24")]
+    do(engine, type="set_cap", side=B)
+    cap = cap_view(engine)
+    assert cap["limited"] is False
+    assert cap["limit"] is None
+    assert cap["waitlist"] == []
+    assert egress(engine, "192.0.2.4/24") == B
+
+
+def test_b_session_end_purges_that_sessions_waitlist():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.3/24", priority=200)
+    assert waitlist(engine) == [(1, "192.0.2.2/24"), (2, "192.0.2.3/24")]
+    do(engine, type="restart", side=B)
+    assert cap_view(engine)["waitlist"] == []
+    assert side(engine, B)["counts"]["waitlist_purge"] == 2
+    # Accepted routes went stale but were not withdrawn; slots stay occupied.
+    assert cap_view(engine)["occupied"] == 1
+
+
+def test_drop_during_grace_also_purges_session_waitlist():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="restart", side=B)
+    do(engine, type="reconnect", side=B)
+    # The stale retained route still holds the single slot.
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    do(engine, type="drop", side=B)
+    assert cap_view(engine)["waitlist"] == []
+    assert side(engine, B)["counts"]["waitlist_purge"] == 1
+
+
+def test_eor_withdraw_frees_slot_and_backfills_waitlist():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="restart", side=B)  # purges any queue; p1 stale keeps the slot
+    do(engine, type="reconnect", side=B)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)  # queued
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    do(engine, type="complete", side=B)  # stale p1 withdrawn -> slot frees -> p2 admitted
+    snap = engine.snapshot()
+    assert cap_view(snap)["waitlist"] == []
+    assert egress(engine, "192.0.2.2/24") == B
+    assert egress(engine, "192.0.2.1/24") == A  # stale p1 was withdrawn
+    eor = [e for e in snap["events"] if e["type"] == "eor"][-1]
+    assert eor["admitted"] == ["192.0.2.2/24"]
+
+
+def test_grace_expiry_backfills_waitlist_in_same_batch():
+    engine = cap_only_engine(grace=30)
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="restart", side=B)
+    do(engine, type="reconnect", side=B)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)  # queued
+    batches_before = engine.snapshot()["metrics"]["recompute_batches"]
+    do(engine, type="advance", seconds=30)
+    snap = engine.snapshot()
+    assert side(engine, B)["state"] == "UP"
+    assert cap_view(snap)["waitlist"] == []
+    assert egress(engine, "192.0.2.2/24") == B
+    # Expiry withdrawal and backfill admission share one published batch.
+    assert snap["metrics"]["recompute_batches"] == batches_before + 1
+
+
+def test_b_readvertise_of_new_prefix_also_respects_cap_and_queues():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    # A re-report of a brand-new B prefix must not bypass the cap.
+    do(engine, type="readvertise", side=B, prefix="192.0.2.2/24", priority=200)
+    cap = cap_view(engine)
+    assert cap["occupied"] == 1
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    # Re-reporting the queued prefix only refreshes its priority.
+    do(engine, type="readvertise", side=B, prefix="192.0.2.2/24", priority=300)
+    assert cap_view(engine)["waitlist"][0]["priority"] == 300
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    # A readvertise of an already accepted (stale) prefix keeps its slot.
+    do(engine, type="restart", side=B)
+    do(engine, type="reconnect", side=B)
+    do(engine, type="readvertise", side=B, prefix="192.0.2.1/24", priority=250)
+    assert cap_view(engine)["occupied"] == 1
+    row = next(r for r in engine.snapshot()["prefixes"] if r["prefix"] == "192.0.2.1/24")
+    assert row["routes"][B]["fresh"] is True and row["routes"][B]["priority"] == 250
+
+
+def test_a_readvertise_is_unaffected_by_b_cap():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="restart", side=A)
+    do(engine, type="reconnect", side=A)
+    # A-side re-reports never go through the B cap gate.
+    do(engine, type="readvertise", side=A, prefix="192.0.2.1/24", priority=200)
+    assert egress(engine, "192.0.2.1/24") == A
+
+
+def test_reset_restores_unlimited_cap_and_clears_waitlist():
+    engine = cap_only_engine()
+    do(engine, type="set_cap", side=B, limit=1)
+    do(engine, type="advertise", side=B, prefix="192.0.2.1/24", priority=200)
+    do(engine, type="advertise", side=B, prefix="192.0.2.2/24", priority=200)
+    assert waitlist(engine) == [(1, "192.0.2.2/24")]
+    do(engine, type="reset")
+    cap = cap_view(engine)
+    assert cap["limited"] is False
+    assert cap["limit"] is None
+    assert cap["occupied"] == 0
+    assert cap["waitlist"] == []
+    assert all(row["b_waitlist_rank"] is None for row in engine.snapshot()["prefixes"])
